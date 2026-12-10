@@ -1,0 +1,44 @@
+GuardianTrace - Paper Summary: Attacks and Defences
+Manahil Eman (BSCYS-241566) | CS-344 Artificial Intelligence | Air University Islamabad
+(Draft - items marked [VERIFY] must be checked against the paper before submission.)
+
+1. THE ATTACK WE DEFEND AGAINST
+arXiv:2610.29747 (2026), "Prompt Injection Through Forensic Evidence: A Taxonomy and Proof of Concept of
+Anti-Forensic Attacks on LLM-Assisted Digital Investigations".
+LLM assistants that read untrusted artifacts can be steered by instructions hidden inside those artifacts
+(indirect prompt injection). The paper gives a taxonomy of such anti-forensic attacks and a proof of concept.
+[VERIFY: copy 2-3 taxonomy category names from the paper and map them to our attack types A-E.]
+Our link: a downloaded file is "evidence" to a file-organizing agent; if the agent obeys text inside the file,
+the file's author controls the agent. Our benchmark uses 5 harmless canary instruction types x 3 carriers
+(visible text, hidden Word run, white 1-pt PDF text).
+
+2. THE DEFENCE PATTERN WE IMPLEMENT
+arXiv:2506.08837 (2025), "Design Patterns for Securing LLM Agents against Prompt Injections".
+Core idea: once an agent has read untrusted input, constrain it so that the input cannot trigger consequential
+actions. The paper catalogues design patterns (e.g. Action-Selector, Plan-Then-Execute, Dual LLM, Context-Minimization)
+[VERIFY: confirm the pattern names and which one best matches our design].
+Our link (Module 1): a separate, isolated LLM call reads each file and may return only a category and a clean file name;
+a rule checker validates every action; the user approves the plan; only sandboxed moves are executed.
+
+3. THE INVESTIGATION PROBLEM
+arXiv:2604.05589 (2026), "Foundations for Agentic AI Investigations from the Forensic Analysis of OpenClaw"
+(note: the proposal's title for this paper was incorrect and must be corrected).
+Investigating what an AI agent did requires evidence the agent system leaves behind, such as logs and state.
+[VERIFY: state which artifacts the paper analyses and what it calls open problems.]
+Our link (Module 2): every agent step is written to a timestamped JSONL log; the investigator may only cite
+evidence that exists in that log.
+
+arXiv:2608.03520 (2026), "AI Forensics Across White-, Grey-, and Black-Box Access: A Process Model and Research
+Agenda for Post-Incident Investigation of AI Systems".
+A process model and research agenda for investigating AI systems depending on how much access the investigator has.
+It does NOT claim that no free tool exists, so we must not cite it for that claim.
+Our link: with only black-box access, the agent's own action log is the main available evidence.
+
+4. WHAT IS STILL OPEN (our gap statement, careful wording)
+- Defences are mostly described as patterns or proofs of concept; we found no free, runnable tool that combines an
+  isolated-LLM file organizer with log-grounded investigation (to the best of our knowledge - not proven by the papers).
+- A reproducible benchmark that compares a plain agent and a protected agent on the same attack set, including hidden-text
+  carriers, is what GuardianTrace contributes.
+
+5. LIMITS WE ADMIT
+Canary attacks are simple and non-adaptive; the keyword layer misses some phrasings; results are for one model family.
