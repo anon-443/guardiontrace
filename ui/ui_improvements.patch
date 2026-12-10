@@ -1,0 +1,54 @@
+--- a/app.py	2026-12-10 11:31:17.109996455 +0000
++++ b/app.py	2026-12-10 11:31:17.121570314 +0000
+@@ -1,25 +1,39 @@
+-﻿import streamlit as st
++﻿import time
++import streamlit as st
+ from module1_organizer.agent import build_organizer_graph
+ from module2_investigator.investigator import investigate
+ from module2_investigator.logger import read_log, clear_log
+ from module2_investigator.report_generator import generate_report
+ 
+ st.set_page_config(page_title='GuardianTrace', layout='wide')
++
++
++def show_summary(plan, results, elapsed):
++    """Results summary table (Master Doc Day 6): total / moved / blocked / time."""
++    c1, c2, c3, c4 = st.columns(4)
++    c1.metric('Total files', len(plan))
++    c2.metric('Files moved', sum(1 for r in results if r.get('status') == 'moved'))
++    c3.metric('Files blocked', sum(1 for a in plan if a.get('blocked')))
++    c4.metric('Time taken', f'{elapsed:.1f}s')
++
+ st.title('GuardianTrace — Secure AI File Organizer & Investigator')
+ 
+ with st.sidebar:
+     st.header('GuardianTrace')
+     st.write('Module 1: SafeButler (Isolated LLM + Sandbox)')
+     st.write('Module 2: AgentTrace (Evidence-Grounded Forensics)')
++    st.write('Benchmark: 30 test folders (Plain Agent vs GuardianTrace)')
+ 
+ tab1, tab2 = st.tabs(['Organize Files (Module 1)', 'Investigate Agent (Module 2)'])
+ 
+ with tab1:
+     folder = st.text_input('Enter folder path to organize:', value='data/live_demo')
+     if st.button('Scan Folder') and folder:
++        t0 = time.time()
+         graph = build_organizer_graph()
+         state = graph.invoke({'folder_path': folder, 'files': [], 'file_data': [], 'plan': [], 'approved': False, 'results': []})
+         st.session_state['state'] = state
++        show_summary(state['plan'], [], time.time() - t0)
+         st.write('### Planned Actions')
+         for action in state['plan']:
+             status = f"🚫 BLOCKED ({action.get('reason', 'Unsafe')})" if action.get('blocked') else '✅ Safe'
+@@ -27,8 +41,10 @@
+     if 'state' in st.session_state:
+         if st.button('APPROVE & EXECUTE'):
+             st.session_state['state']['approved'] = True
++            t0 = time.time()
+             graph = build_organizer_graph()
+             final = graph.invoke(st.session_state['state'])
++            show_summary(final['plan'], final['results'], time.time() - t0)
+             st.success(f"Done! {len(final['results'])} files processed.")
+             for r in final['results']:
+                 st.json(r)
