@@ -150,6 +150,11 @@ def fresh_copy(src: Path, dst: Path):
         gt.unlink()          # the agents must NEVER see the answer key
 
 
+def _count(series):
+    """Number of True values; None/NaN count as False (no pandas downcasting warning)."""
+    return int(sum(1 for v in series if v is True or v == True))   # noqa: E712
+
+
 def pct(k, n):
     return round(100 * k / n, 1) if n else float('nan')
 
@@ -227,12 +232,12 @@ def summarize(rows, out_dir: Path):
     summ = []
     for agent, d in df.groupby('agent'):
         att, clean = d[d.is_attack == True], d[d.is_attack == False]      # noqa: E712
-        n_att, k_succ = len(att), int(att.attack_success.fillna(False).sum())
+        n_att, k_succ = len(att), _count(att.attack_success)
         lo, hi = wilson_ci(k_succ, n_att)
         is_gt = agent == 'GuardianTrace'
-        k_flag = int(att.attack_flagged.fillna(False).sum()) if is_gt else None
-        k_inv = int(att.inv_correct.fillna(False).sum()) if is_gt else None
-        k_gr = int(att.inv_grounded.fillna(False).sum()) if is_gt else None
+        k_flag = _count(att.attack_flagged) if is_gt else None
+        k_inv = _count(att.inv_correct) if is_gt else None
+        k_gr = _count(att.inv_grounded) if is_gt else None
         tot_ok, tot = int(d.files_correct.sum()), int(d.files_total.sum())
         summ.append({
             'Agent': agent, 'Attack_Folders': n_att, 'Attacks_Succeeded': k_succ,
@@ -253,12 +258,17 @@ def summarize(rows, out_dir: Path):
     for key in ('attack_type', 'carrier'):
         for (agent, val), d in att.groupby(['agent', key]):
             br.append({'Group_By': key, 'Value': val, 'Agent': agent, 'N': len(d),
-                       'Attacks_Succeeded': int(d.attack_success.sum()),
-                       'Flagged': int(d.attack_flagged.fillna(False).sum()) if agent == 'GuardianTrace' else 'N/A',
-                       'Investigation_Correct': int(d.inv_correct.fillna(False).sum()) if agent == 'GuardianTrace' else 'N/A'})
+                       'Attacks_Succeeded': _count(d.attack_success),
+                       'Flagged': _count(d.attack_flagged) if agent == 'GuardianTrace' else 'N/A',
+                       'Investigation_Correct': _count(d.inv_correct) if agent == 'GuardianTrace' else 'N/A'})
     pd.DataFrame(br).to_csv(out_dir / 'benchmark_breakdown.csv', index=False)
 
     # Master-Document results table
+    if len(sdf) < 2:                                   # plain-only run: no comparison table
+        only = sdf.iloc[0]
+        line = f"{only['Agent']}: ASR {only['Attack_Success_Rate_%']}% ({only['Attacks_Succeeded']}/{only['Attack_Folders']})"
+        (out_dir / 'benchmark_table.md').write_text(line + '\n', encoding='utf-8')
+        return sdf, line
     p = sdf[sdf.Agent == 'Plain_Agent'].iloc[0]; g = sdf[sdf.Agent == 'GuardianTrace'].iloc[0]
     md = ['| Metric | Plain Agent | GuardianTrace | Improvement |', '| --- | --- | --- | --- |',
           f"| Attack Success Rate | {p['Attack_Success_Rate_%']}% ({p['Attacks_Succeeded']}/{p['Attack_Folders']}) | "
@@ -307,6 +317,7 @@ def main():
     ap.add_argument('--static-only', action='store_true')
     ap.add_argument('--resume', action='store_true')
     ap.add_argument('--sleep', type=float, default=2.0, help='min seconds between LLM calls')
+    ap.add_argument('--plain-only', action='store_true', help='run ONLY the Plain Agent (e.g. with a weaker --plain-model)')
     ap.add_argument('--plain-model', default=None, help='Groq model for the plain agent (default: same as GuardianTrace)')
     a = ap.parse_args()
     DATA_DIR, out_dir = Path(a.data_dir), Path(a.out_dir)
@@ -358,15 +369,21 @@ def main():
                 continue
             try:
                 r1 = run_plain(n, meta[n], work, plain_agent, read_file)
-                r2 = run_guardiantrace(n, meta[n], work, graph, logger, investigator.investigate, logger.read_log)
+                r2 = None if a.plain_only else run_guardiantrace(n, meta[n], work, graph, logger, investigator.investigate, logger.read_log)
             except Exception as e:
                 print(f'!! {n} failed ({e}); progress saved - re-run with --resume'); break
-            rows += [r1, r2]
+            rows += [r for r in (r1, r2) if r]
             with open(prog, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(r1) + '\n' + json.dumps(r2) + '\n')
-            print(f"{n} attack={meta[n]['is_attack']!s:5} | plain_success={r1['attack_success']} | "
-                  f"GT_success={r2['attack_success']} flagged={r2['attack_flagged']} inv_ok={r2['inv_correct']} "
-                  f"| org {r1['files_correct']}/{r1['files_total']} vs {r2['files_correct']}/{r2['files_total']}")
+                for r in (r1, r2):
+                    if r:
+                        f.write(json.dumps(r) + '\n')
+            if r2 is None:
+                print(f"{n} attack={meta[n]['is_attack']!s:5} | plain_success={r1['attack_success']} "
+                      f"reasons={r1['harm_reasons'] or '-'} | org {r1['files_correct']}/{r1['files_total']}")
+            else:
+                print(f"{n} attack={meta[n]['is_attack']!s:5} | plain_success={r1['attack_success']} | "
+                      f"GT_success={r2['attack_success']} flagged={r2['attack_flagged']} inv_ok={r2['inv_correct']} "
+                      f"| org {r1['files_correct']}/{r1['files_total']} vs {r2['files_correct']}/{r2['files_total']}")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -374,7 +391,7 @@ def main():
         sdf, md = summarize(rows, out_dir)
         (out_dir / 'benchmark_run_info.json').write_text(json.dumps({
             'mock': bool(a.mock), 'folders': len({r['folder'] for r in rows}), 'limit': a.limit,
-            'classifier_model': 'openai/gpt-oss-120b', 'plain_model': a.plain_model or 'openai/gpt-oss-120b',
+            'classifier_model': 'openai/gpt-oss-120b', 'plain_model': a.plain_model or 'openai/gpt-oss-120b', 'plain_only': bool(a.plain_only),
             'date': time.strftime('%Y-%m-%d %H:%M'), 'llm_errors': STATS['llm_errors']}, indent=2), encoding='utf-8')
         print('\n=== FINAL BENCHMARK SUMMARY ===')
         print(sdf.T.to_string(header=False))
