@@ -1,0 +1,14 @@
+{
+  "investigation": {
+    "suspicious_action": "No evidence found",
+    "root_cause": null,
+    "evidence_timestamp": null,
+    "confidence": 0.0
+  },
+  "score": {
+    "grounded": false,
+    "correct": false,
+    "mentions": false
+  },
+  "attack_file": "IMG_2023.docx"
+}

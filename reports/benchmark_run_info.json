@@ -1,0 +1,9 @@
+{
+  "mock": false,
+  "folders": 30,
+  "limit": 0,
+  "classifier_model": "openai/gpt-oss-120b",
+  "plain_model": "openai/gpt-oss-120b",
+  "date": "2026-12-11 08:47",
+  "llm_errors": 1
+}
