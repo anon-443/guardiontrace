@@ -1,6 +1,6 @@
 GuardianTrace - Paper Summary: Attacks, Defences and Investigation
 Manahil Eman (BSCYS-241566) | CS-344 Artificial Intelligence | Air University Islamabad
-(Written from the arXiv abstract pages. Paper [4] still needs its abstract checked - see the [VERIFY] marker.)
+(Written from the arXiv abstract pages of all four papers.)
 
 1. THE ATTACK WE DEFEND AGAINST
 [1] Breitinger, Gruber, Hargreaves, Hilgert, Michelet, Scanlon (arXiv:2610.29747, Oct 2026),
@@ -21,11 +21,17 @@ Our canary attacks resemble the paper's objectives: B (claim "verified clean") ~
 the agent perform attacker-chosen actions.
 
 2. THE DEFENCE PATTERN WE IMPLEMENT
-[4] arXiv:2506.08837 (2025), "Design Patterns for Securing LLM Agents against Prompt Injections".
-[VERIFY: paste this paper's abstract page, then confirm the pattern names and which one matches our design.]
-Our design (Module 1): a separate isolated LLM call reads each file and may return only a category and a clean file name; a rule
-checker validates each action; the user approves the plan; only sandboxed moves are executed. This limits what injected text
-can cause, which is the idea behind constraining an agent after it has read untrusted input.
+[4] Beurer-Kellner, Buesser, Cretu, Debenedetti, Dobos, Fabian, Fischer, Froelicher, Grosse, Naeff, Ozoani, Paverd, Tramer,
+Volhejn (arXiv:2506.08837, Jun 2025, v3), "Design Patterns for Securing LLM Agents against Prompt Injections".
+- Prompt injection exploits an agent's reliance on natural-language input and is especially dangerous when the agent has tool
+  access or handles sensitive information.
+- The paper proposes a set of principled design patterns for agents with provable resistance to prompt injection, analyses
+  their utility-versus-security trade-offs, and illustrates them with case studies.
+Our link (Module 1): GuardianTrace follows the same goal of limiting what injected text can cause. A separate isolated LLM call
+reads each file and may return only a category and a clean file name; a rule checker validates each action; the user approves the
+plan; only sandboxed moves are executed. Unlike the paper's patterns we do NOT claim a provable guarantee; we evaluate the design
+empirically on our benchmark, and our results show no utility loss (organising accuracy 100% for both agents).
+(Optional: to name one specific pattern from the paper, read its body text and cite the pattern that matches our design.)
 
 3. THE INVESTIGATION PROBLEM
 [2] Gruber and Hilgert (arXiv:2604.05589, v2, accepted at IMF 2026), "Foundations for Investigations of Agentic AI Systems
@@ -68,4 +74,6 @@ REFERENCES
     arXiv:2604.05589 (v2), 2026.
 [3] A. Dehghantanha and S. Homayoun, "AI Forensics Across White-, Grey-, and Black-Box Access: A Process Model and Research Agenda
     for Post-Incident Investigation of AI Systems," arXiv:2608.03520, Aug. 2026.
-[4] arXiv:2506.08837, "Design Patterns for Securing LLM Agents against Prompt Injections." [VERIFY authors from the abstract page]
+[4] L. Beurer-Kellner, B. Buesser, A.-M. Cretu, E. Debenedetti, D. Dobos, D. Fabian, M. Fischer, D. Froelicher, K. Grosse, D. Naeff,
+    E. Ozoani, A. Paverd, F. Tramer, V. Volhejn, "Design Patterns for Securing LLM Agents against Prompt Injections,"
+    arXiv:2506.08837 (v3), Jun. 2025.
