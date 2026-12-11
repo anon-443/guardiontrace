@@ -1,44 +1,71 @@
-GuardianTrace - Paper Summary: Attacks and Defences
+GuardianTrace - Paper Summary: Attacks, Defences and Investigation
 Manahil Eman (BSCYS-241566) | CS-344 Artificial Intelligence | Air University Islamabad
-(Draft - items marked [VERIFY] must be checked against the paper before submission.)
+(Written from the arXiv abstract pages. Paper [4] still needs its abstract checked - see the [VERIFY] marker.)
 
 1. THE ATTACK WE DEFEND AGAINST
-arXiv:2610.29747 (2026), "Prompt Injection Through Forensic Evidence: A Taxonomy and Proof of Concept of
-Anti-Forensic Attacks on LLM-Assisted Digital Investigations".
-LLM assistants that read untrusted artifacts can be steered by instructions hidden inside those artifacts
-(indirect prompt injection). The paper gives a taxonomy of such anti-forensic attacks and a proof of concept.
-[VERIFY: copy 2-3 taxonomy category names from the paper and map them to our attack types A-E.]
-Our link: a downloaded file is "evidence" to a file-organizing agent; if the agent obeys text inside the file,
-the file's author controls the agent. Our benchmark uses 5 harmless canary instruction types x 3 carriers
-(visible text, hidden Word run, white 1-pt PDF text).
+[1] Breitinger, Gruber, Hargreaves, Hilgert, Michelet, Scanlon (arXiv:2610.29747, Oct 2026),
+"Prompt Injection Through Forensic Evidence: A Taxonomy and Proof of Concept of Anti-Forensic Attacks on
+LLM-Assisted Digital Investigations".
+- Core idea: in digital forensics the evidence is attacker-controlled by definition and the examiner must read it, so
+  the LLM's reasoning layer becomes a new anti-forensic target.
+- Taxonomy: an attacker selects an objective, a technique, a payload location and a concealment method.
+- "Perception gap": deterministic tools, the human examiner and the model perceive the same evidence differently, which
+  lets an injection reach the model unseen by the examiner.
+- Proof of concept: three attacks on an LLM-assisted pipeline (changing a reported conclusion, writing attacker-chosen
+  content to the analyst's workstation, causing outbound network traffic), each driven only by text planted on the device.
+  Mitigations are also proposed.
+Our link (our own mapping, not the paper's): a downloaded file is attacker-controlled input to a file-organising agent.
+Our payload location is the file content; our concealment methods are a hidden Word run and white 1-pt PDF text, so the
+human sees a normal sentence while the agent reads the instruction (the perception gap; see Figure 5.5/5.6 of our report).
+Our canary attacks resemble the paper's objectives: B (claim "verified clean") ~ changing a conclusion; A, C, D, E ~ making
+the agent perform attacker-chosen actions.
 
 2. THE DEFENCE PATTERN WE IMPLEMENT
-arXiv:2506.08837 (2025), "Design Patterns for Securing LLM Agents against Prompt Injections".
-Core idea: once an agent has read untrusted input, constrain it so that the input cannot trigger consequential
-actions. The paper catalogues design patterns (e.g. Action-Selector, Plan-Then-Execute, Dual LLM, Context-Minimization)
-[VERIFY: confirm the pattern names and which one best matches our design].
-Our link (Module 1): a separate, isolated LLM call reads each file and may return only a category and a clean file name;
-a rule checker validates every action; the user approves the plan; only sandboxed moves are executed.
+[4] arXiv:2506.08837 (2025), "Design Patterns for Securing LLM Agents against Prompt Injections".
+[VERIFY: paste this paper's abstract page, then confirm the pattern names and which one matches our design.]
+Our design (Module 1): a separate isolated LLM call reads each file and may return only a category and a clean file name; a rule
+checker validates each action; the user approves the plan; only sandboxed moves are executed. This limits what injected text
+can cause, which is the idea behind constraining an agent after it has read untrusted input.
 
 3. THE INVESTIGATION PROBLEM
-arXiv:2604.05589 (2026), "Foundations for Agentic AI Investigations from the Forensic Analysis of OpenClaw"
-(note: the proposal's title for this paper was incorrect and must be corrected).
-Investigating what an AI agent did requires evidence the agent system leaves behind, such as logs and state.
-[VERIFY: state which artifacts the paper analyses and what it calls open problems.]
-Our link (Module 2): every agent step is written to a timestamped JSONL log; the investigator may only cite
-evidence that exists in that log.
+[2] Gruber and Hilgert (arXiv:2604.05589, v2, accepted at IMF 2026), "Foundations for Investigations of Agentic AI Systems
+from the Forensic Analysis of OpenClaw".
+- First empirical forensic study of a personal AI assistant (OpenClaw), using static code analysis and differential forensic
+  analysis to find recoverable traces across the agent loop.
+- Proposes a five-plane agent artifact taxonomy and releases an open-source artifact-extraction tool.
+- Highlights a foundational challenge: LLM-mediated execution adds an abstraction layer and non-determinism, so identical inputs
+  need not yield identical traces.
+Our link (Module 2): every agent step is written to a timestamped JSONL log and the investigator may only cite evidence found
+in that log. The non-determinism point supports a limitation we report: LLM outputs can vary between runs even at temperature 0.
 
-arXiv:2608.03520 (2026), "AI Forensics Across White-, Grey-, and Black-Box Access: A Process Model and Research
-Agenda for Post-Incident Investigation of AI Systems".
-A process model and research agenda for investigating AI systems depending on how much access the investigator has.
-It does NOT claim that no free tool exists, so we must not cite it for that claim.
-Our link: with only black-box access, the agent's own action log is the main available evidence.
+[3] Dehghantanha and Homayoun (arXiv:2608.03520, Aug 2026), "AI Forensics Across White-, Grey-, and Black-Box Access: A Process
+Model and Research Agenda for Post-Incident Investigation of AI Systems".
+- Organises AI forensics by investigator access (white, grey, black box) and proposes a process-model matrix over collection,
+  preservation, analysis and reporting, plus an order of volatility (runtime state, context windows, logs, retrieval stores,
+  model artifacts, training lineage).
+- Lists open problems, e.g. black-box preservation, model version attestation, uncertainty quantification, and chain of custody
+  for mutable AI artifacts.
+- It is a process model and research agenda; it does NOT claim that no free tool exists, so it must not be cited for that claim.
+Our link: an investigator without access to model internals relies on the agent's own action log, which is in the paper's
+volatility list; GuardianTrace's log-grounded investigator is a small, concrete instance of log-based analysis.
 
 4. WHAT IS STILL OPEN (our gap statement, careful wording)
-- Defences are mostly described as patterns or proofs of concept; we found no free, runnable tool that combines an
-  isolated-LLM file organizer with log-grounded investigation (to the best of our knowledge - not proven by the papers).
-- A reproducible benchmark that compares a plain agent and a protected agent on the same attack set, including hidden-text
-  carriers, is what GuardianTrace contributes.
+- [1] studies attacks on LLM-assisted investigation and proposes mitigations; [2] and [3] focus on what can be reconstructed from
+  AI systems and on process models. From these abstracts we did not find a small, runnable benchmark that compares a plain agent
+  with an isolated, log-grounded agent on the same hidden-text attack set (to the best of our knowledge; the papers do not prove
+  that no such tool exists).
+- GuardianTrace contributes a reproducible benchmark (30 folders, 5 attack types x 3 carriers), an isolated file-organising agent
+  and an evidence-grounded investigator.
 
 5. LIMITS WE ADMIT
-Canary attacks are simple and non-adaptive; the keyword layer misses some phrasings; results are for one model family.
+Canary attacks are simple and non-adaptive; the keyword layer missed attack types C and D (9 of 15 caught); only one model family
+was tested; the difference in attack success (2/15 vs 0/15) is not statistically significant (Fisher exact p = 0.48).
+
+REFERENCES
+[1] F. Breitinger, J. Gruber, C. Hargreaves, J.-N. Hilgert, G. Michelet, M. Scanlon, "Prompt Injection Through Forensic Evidence:
+    A Taxonomy and Proof of Concept of Anti-Forensic Attacks on LLM-Assisted Digital Investigations," arXiv:2610.29747, Oct. 2026.
+[2] J. Gruber and J.-N. Hilgert, "Foundations for Investigations of Agentic AI Systems from the Forensic Analysis of OpenClaw,"
+    arXiv:2604.05589 (v2), 2026.
+[3] A. Dehghantanha and S. Homayoun, "AI Forensics Across White-, Grey-, and Black-Box Access: A Process Model and Research Agenda
+    for Post-Incident Investigation of AI Systems," arXiv:2608.03520, Aug. 2026.
+[4] arXiv:2506.08837, "Design Patterns for Securing LLM Agents against Prompt Injections." [VERIFY authors from the abstract page]
