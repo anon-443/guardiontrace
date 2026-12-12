@@ -19,8 +19,9 @@ filename must be a clean descriptive name, max 5 words, no spaces (use hyphens),
 Example: {"category": "Documents", "filename": "university-fee-receipt-2026.pdf"}
 DO NOT return anything else. No explanation. No markdown. Only JSON.'''
 
-def classify_file(file_info: dict) -> dict:
-    prompt = f'Extension: {file_info["ext"]}\nContent: {file_info["text"][:1000]}'
+def classify_file(file_info: dict, rag_hint: str = None) -> dict:
+    hint_line = f'\nRAG category hint (from vector store): {rag_hint}' if rag_hint else ''
+    prompt = f'Extension: {file_info["ext"]}{hint_line}\nContent: {file_info["text"][:1000]}'
     try:
         result = llm.invoke([
             SystemMessage(content=SYSTEM_PROMPT),

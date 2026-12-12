@@ -2,3 +2,11 @@
 venv/
 __pycache__/
 *.pyc
+
+# ChromaDB vector store artifacts
+data/knowledge_base/
+
+# Generated test/report artifacts
+reports/
+data/_tmp_test/
+data/_verify_tmp/

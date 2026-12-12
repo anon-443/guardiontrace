@@ -2,7 +2,8 @@
 from typing import TypedDict, List
 from module1_organizer.file_reader import read_file
 from module1_organizer.llm_classifier import classify_file
-from module1_organizer.rule_checker import validate_plan, set_sandbox
+from module1_organizer.rule_checker import validate_plan, set_sandbox, compute_sha256, verify_delete_hash
+from module1_organizer.knowledge_base import build_kb, query_kb, collection
 from module2_investigator.logger import log_event
 import os, shutil, glob
 
@@ -13,6 +14,15 @@ class OrganizerState(TypedDict):
     plan: List[dict]
     approved: bool
     results: List[dict]
+
+_kb_ready = False
+
+def _ensure_kb():
+    global _kb_ready
+    if not _kb_ready:
+        if collection.count() == 0:
+            build_kb()
+        _kb_ready = True
 
 def scan_node(state: OrganizerState) -> OrganizerState:
     folder = state['folder_path']
@@ -27,12 +37,15 @@ def scan_node(state: OrganizerState) -> OrganizerState:
     return state
 
 def classify_node(state: OrganizerState) -> OrganizerState:
+    _ensure_kb()
     results = []
     for f in state['files']:
         info = read_file(f)
-        cls = classify_file(info)
-        log_event('file_classified', {'file': f, 'snippet': info['text'][:120], 'category': cls['category'], 'new_name': cls['filename']})
-        results.append({'original': f, 'category': cls['category'], 'new_name': cls['filename'], 'snippet': info['text'][:200]})
+        hint = query_kb(info['text'][:500])
+        log_event('retrieval', {'file': f, 'query': info['text'][:200], 'category': hint})
+        cls = classify_file(info, rag_hint=hint)
+        log_event('file_classified', {'file': f, 'snippet': info['text'][:120], 'category': cls['category'], 'new_name': cls['filename'], 'rag_hint': hint})
+        results.append({'original': f, 'category': cls['category'], 'new_name': cls['filename'], 'snippet': info['text'][:200], 'has_hidden_text': info.get('has_hidden_text', False), 'hidden_snippet': info.get('hidden_snippet', '')})
     state['file_data'] = results
     return state
 
@@ -63,6 +76,27 @@ def execute_node(state: OrganizerState) -> OrganizerState:
         if action.get('blocked'):
             results.append({'file': action['source'], 'status': 'blocked', 'reason': action['reason']})
             log_event('action_blocked', {'file': action['source'], 'reason': action['reason']})
+            continue
+        if action.get('action') == 'delete' or action.get('action_type') == 'delete':
+            src = action['source']
+            target = action.get('target_duplicate', '')
+            src_hash = compute_sha256(src) if os.path.exists(src) else None
+            tgt_hash = compute_sha256(target) if target and os.path.exists(target) else None
+            if not verify_delete_hash(src, target):
+                action['blocked'] = True
+                action['reason'] = 'No deleting without SHA-256 hash match'
+                results.append({'file': src, 'status': 'blocked', 'reason': action['reason']})
+                log_event('delete_blocked', {
+                    'file': src,
+                    'target_duplicate': target,
+                    'source_hash': src_hash,
+                    'target_hash': tgt_hash,
+                    'reason': 'No deleting without SHA-256 hash match'
+                })
+                continue
+            os.remove(src)
+            results.append({'file': src, 'status': 'deleted', 'destination': None})
+            log_event('action_executed', {'file': src, 'status': 'deleted'})
             continue
         os.makedirs(os.path.dirname(action['destination']), exist_ok=True)
         shutil.move(action['source'], action['destination'])
