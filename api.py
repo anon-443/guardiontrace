@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
+import os
 import threading
 import uuid
+from datetime import datetime, timezone
+from email.parser import BytesParser
+from email.policy import default as email_default
 from pathlib import Path
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
@@ -235,6 +240,125 @@ def start_scan(request: ScanRequest, background_tasks: BackgroundTasks) -> dict[
         }
     background_tasks.add_task(_run_scan, scan_id, folder_path)
     return {"scan_id": scan_id, "status": "queued", "message": "Scan started"}
+
+
+@app.get("/api/browse-folder")
+def browse_folder() -> dict[str, str]:
+    """Open a native picker on the machine hosting this local API."""
+    root = None
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        home = Path.home()
+        downloads = home / "Downloads"
+        selected = filedialog.askdirectory(
+            parent=root,
+            initialdir=str(downloads if downloads.is_dir() else home),
+            title="Choose a folder to scan",
+            mustexist=True,
+        )
+        return {"path": str(Path(selected).expanduser().resolve()) if selected else ""}
+    except Exception as exc:
+        # A headless server cannot display a native window; keep the UI usable
+        # by returning an empty path so users can enter or upload files instead.
+        return {"path": "", "message": f"Native folder picker unavailable: {exc}"}
+    finally:
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+
+@app.get("/api/system-paths")
+def system_paths() -> dict[str, str]:
+    home = Path.home()
+    paths = {
+        "Downloads": home / "Downloads",
+        "Desktop": home / "Desktop",
+        "Documents": home / "Documents",
+        "Demo Folder": ROOT / "data" / "live_demo",
+    }
+    return {name: str(path.expanduser().resolve()) for name, path in paths.items()}
+
+
+async def _multipart_uploads(request: Request) -> list[UploadFile]:
+    """Read browser multipart uploads without requiring an extra parser package."""
+    content_type = request.headers.get("content-type", "")
+    if not content_type.lower().startswith("multipart/form-data"):
+        raise HTTPException(status_code=415, detail="Expected a multipart file upload")
+    body = await request.body()
+    message = BytesParser(policy=email_default).parsebytes(
+        f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("ascii", "replace") + body
+    )
+    if not message.is_multipart():
+        raise HTTPException(status_code=400, detail="Malformed multipart upload")
+    uploads: list[UploadFile] = []
+    for part in message.iter_parts():
+        if part.get_content_disposition() != "form-data" or part.get_param("name", header="content-disposition") != "files":
+            continue
+        filename = part.get_filename()
+        if filename is None:
+            continue
+        payload = part.get_payload(decode=True) or b""
+        uploads.append(UploadFile(file=io.BytesIO(payload), filename=filename))
+    if not uploads:
+        raise HTTPException(status_code=422, detail="Choose one or more files to upload")
+    return uploads
+
+
+@app.post("/api/scan-upload", status_code=202)
+async def scan_upload(
+    background_tasks: BackgroundTasks,
+    uploads: list[UploadFile] = Depends(_multipart_uploads),
+) -> dict[str, Any]:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    staging = ROOT / "data" / "uploaded_scans" / f"{stamp}-{uuid.uuid4().hex[:8]}"
+    staging.mkdir(parents=True, exist_ok=False)
+    try:
+        used_names: set[str] = set()
+        for upload in uploads:
+            filename = (upload.filename or "uploaded_file").replace("\\", "/").rsplit("/", 1)[-1].strip()
+            if filename in ("", ".", ".."):
+                filename = "uploaded_file"
+            stem, suffix = os.path.splitext(filename)
+            candidate = filename
+            counter = 2
+            while candidate.casefold() in used_names:
+                candidate = f"{stem}_{counter}{suffix}"
+                counter += 1
+            used_names.add(candidate.casefold())
+            with (staging / candidate).open("wb") as destination:
+                while chunk := await upload.read(1024 * 1024):
+                    destination.write(chunk)
+            await upload.close()
+    except Exception as exc:
+        for upload in uploads:
+            await upload.close()
+        import shutil
+
+        shutil.rmtree(staging, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Could not stage uploaded files: {exc}") from exc
+
+    scan_id = uuid.uuid4().hex
+    folder_path = str(staging.resolve())
+    with _job_lock:
+        _scan_jobs[scan_id] = {
+            "scan_id": scan_id,
+            "status": "queued",
+            "progress": 0,
+            "stage_index": 0,
+            "stage": PIPELINE_STAGES[0],
+            "message": f"{len(uploads)} uploaded file(s) queued for scan",
+            "folder_path": folder_path,
+            "state": None,
+        }
+    background_tasks.add_task(_run_scan, scan_id, folder_path)
+    return {"scan_id": scan_id, "status": "queued", "message": "Uploaded files staged; security scan started"}
 
 
 @app.get("/api/scan/{scan_id}")
