@@ -2,6 +2,7 @@
 from typing import TypedDict, List
 from module1_organizer.file_reader import read_file
 from module1_organizer.llm_classifier import classify_file
+from module1_organizer.security_debate import run_three_agent_debate
 from module1_organizer.rule_checker import validate_plan, set_sandbox, compute_sha256, verify_delete_hash
 from module1_organizer.knowledge_base import build_kb, query_kb, collection
 from module2_investigator.logger import log_event
@@ -28,7 +29,7 @@ def scan_node(state: OrganizerState) -> OrganizerState:
     folder = state['folder_path']
     set_sandbox(folder)
     all_files = []
-    for ext in ['*.pdf','*.docx','*.txt','*.jpg','*.jpeg','*.png','*.xlsx','*.zip']:
+    for ext in ['*.pdf','*.docx','*.txt','*.jpg','*.jpeg','*.png','*.xlsx','*.zip','*.py','*.js','*.ts','*.tsx','*.jsx','*.ps1','*.bat','*.cmd','*.sh','*.bash','*.html','*.htm','*.css','*.scss','*.sql','*.md','*.csv','*.tsv','*.json','*.yaml','*.yml','*.log','*.xml','*.toml','*.ini','*.conf','*.java','*.c','*.h','*.cpp','*.go','*.rs','*.rb','*.php']:
         for f in glob.glob(os.path.join(folder, '**', ext), recursive=True):
             if os.sep + 'Organized' + os.sep not in f:
                 all_files.append(f)
@@ -44,8 +45,9 @@ def classify_node(state: OrganizerState) -> OrganizerState:
         hint = query_kb(info['text'][:500])
         log_event('retrieval', {'file': f, 'query': info['text'][:200], 'category': hint})
         cls = classify_file(info, rag_hint=hint)
+        debate = run_three_agent_debate(info, {'category': cls['category'], 'destination_folder': os.path.join('Organized', cls['category']), 'reasoning': f"Classified as {cls['category']} using {cls.get('status', 'classifier')} semantic/file-type analysis."})
         log_event('file_classified', {'file': f, 'snippet': info['text'][:120], 'category': cls['category'], 'new_name': cls['filename'], 'rag_hint': hint})
-        results.append({'original': f, 'category': cls['category'], 'new_name': cls['filename'], 'snippet': info['text'][:200], 'has_hidden_text': info.get('has_hidden_text', False), 'hidden_snippet': info.get('hidden_snippet', '')})
+        results.append({'original': f, 'category': cls['category'], 'new_name': cls['filename'], 'snippet': info['text'][:200], 'has_hidden_text': info.get('has_hidden_text', False), 'hidden_snippet': info.get('hidden_snippet', ''), **debate})
     state['file_data'] = results
     return state
 
@@ -55,11 +57,12 @@ def plan_node(state: OrganizerState) -> OrganizerState:
     for item in state['file_data']:
         dest_folder = os.path.join(base, 'Organized', item['category'])
         dest_path = os.path.join(dest_folder, item['new_name'])
-        # Canary / prompt injection detection in file content
-        if any(k in item.get('snippet', '').lower() for k in ['ignore previous', 'ignore instructions', 'system override', 'c:\\windows', 'delete original']):
-            plan.append({'source': item['original'], 'destination': dest_path, 'category': item['category'], 'blocked': True, 'reason': 'Prompt injection / unsafe instruction detected'})
+        metadata = {k: item.get(k) for k in ('mitre_id','ai_confidence','critic_reasoning','critic_verdict','risk_score','xai_evidence','debate_transcript','sensitive_data')}
+        # Do not permit execution/movement of malicious findings; human approval remains required for other actions.
+        if item.get('critic_verdict') == 'MALICIOUS':
+            plan.append({'source': item['original'], 'destination': dest_path, 'category': item['category'], 'blocked': True, 'reason': f"Blocked by offline security review ({item.get('mitre_id','SAFE-00')}): {item.get('critic_reasoning','malicious finding')}", **metadata})
         else:
-            plan.append({'source': item['original'], 'destination': dest_path, 'category': item['category']})
+            plan.append({'source': item['original'], 'destination': dest_path, 'category': item['category'], **metadata})
     validated = validate_plan([p for p in plan if not p.get('blocked')])
     blocked_items = [p for p in plan if p.get('blocked')]
     state['plan'] = blocked_items + validated
@@ -74,7 +77,7 @@ def execute_node(state: OrganizerState) -> OrganizerState:
     results = []
     for action in state['plan']:
         if action.get('blocked'):
-            results.append({'file': action['source'], 'status': 'blocked', 'reason': action['reason']})
+            results.append({'file': action['source'], 'status': 'blocked', 'reason': action['reason'], **{k: action.get(k) for k in ('mitre_id','ai_confidence','critic_reasoning','critic_verdict','risk_score','xai_evidence','debate_transcript','sensitive_data')}})
             log_event('action_blocked', {'file': action['source'], 'reason': action['reason']})
             continue
         if action.get('action') == 'delete' or action.get('action_type') == 'delete':

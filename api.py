@@ -4,6 +4,7 @@ import copy
 import io
 import json
 import os
+import re
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -52,6 +53,14 @@ class InvestigationRequest(BaseModel):
     description: str = Field(default="", max_length=8000)
 
 
+class SanitizeRequest(BaseModel):
+    file_path: str = Field(min_length=1, max_length=4096)
+
+
+class CopilotRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+
+
 def _backend_organizer():
     try:
         from module1_organizer.agent import build_organizer_graph
@@ -83,6 +92,71 @@ def _set_job(scan_id: str, **values: Any) -> None:
         job = _scan_jobs.get(scan_id)
         if job is not None:
             job.update(values)
+
+
+def _latest_completed_job() -> dict[str, Any] | None:
+    with _job_lock:
+        for job in reversed(list(_scan_jobs.values())):
+            if job.get("status") in ("completed", "executed") and isinstance(job.get("state"), dict):
+                return copy.deepcopy(job)
+    return None
+
+
+def _known_scanned_file(file_path: str) -> tuple[Path, dict[str, Any]]:
+    job = _latest_completed_job()
+    if job is None:
+        raise HTTPException(status_code=409, detail="Complete a scan before selecting a file")
+    state = job["state"]
+    known = set()
+    for value in state.get("files", []) if isinstance(state.get("files"), list) else []:
+        if isinstance(value, str):
+            known.add(str(Path(value).expanduser().resolve()))
+    for key in ("file_data", "plan"):
+        rows = state.get(key, [])
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict):
+                    value = row.get("original", row.get("source"))
+                    if isinstance(value, str):
+                        known.add(str(Path(value).expanduser().resolve()))
+    candidate = Path(file_path).expanduser().resolve()
+    if str(candidate) not in known or not candidate.is_file():
+        raise HTTPException(status_code=404, detail="File is not present in the latest completed scan")
+    return candidate, job
+
+
+_REDACTION_RULES = (
+    ("CNIC", re.compile(r"\b\d{5}-\d{7}-\d\b")),
+    ("API_KEY", re.compile(r"(?i)\b(?:api[_ -]?key|access[_ -]?key|secret[_ -]?key|client[_ -]?secret)\b\s*[:=]\s*[\"']?[A-Za-z0-9_./+=-]{8,}[\"']?")),
+    ("SECRET", re.compile(r"(?i)\b(?:password|passwd|pwd|token|bearer)\b\s*[:=]\s*[\"']?[^\s\"']{6,}")),
+    ("SECRET", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
+    ("EMAIL", re.compile(r"\b[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,190}\.[A-Z]{2,24}\b", re.I)),
+    ("PHONE", re.compile(r"(?<!\w)(?:\+?\d[\d ()-]{8,17}\d)(?!\w)")),
+)
+
+
+def _redact_sensitive_text(text: str) -> tuple[str, dict[str, int]]:
+    counts: dict[str, int] = {}
+    safe = text
+    for label, pattern in _REDACTION_RULES:
+        safe, count = pattern.subn(f"[REDACTED_{label}]", safe)
+        if count:
+            counts[label] = counts.get(label, 0) + count
+    return safe, counts
+
+
+def _verify_audit_chain() -> dict[str, Any]:
+    try:
+        from module2_investigator.logger import verify_log_chain
+        return verify_log_chain()
+    except Exception as exc:
+        return {"valid": False, "checked": 0, "legacy_count": 0, "error": str(exc), "current_hash": None}
+
+
+def _chain_status(entries: list[Any], chain: dict[str, Any]) -> bool | None:
+    if not entries:
+        return None
+    return bool(chain.get("valid") and chain.get("checked", 0) > 0 and chain.get("legacy_count", 0) == 0)
 
 
 def _run_scan(scan_id: str, folder_path: str) -> None:
@@ -361,6 +435,168 @@ async def scan_upload(
     return {"scan_id": scan_id, "status": "queued", "message": "Uploaded files staged; security scan started"}
 
 
+@app.post("/api/sanitize-file")
+def sanitize_file(request: SanitizeRequest) -> dict[str, Any]:
+    source, job = _known_scanned_file(request.file_path)
+    if source.stat().st_size > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File is too large for the local sanitization preview (25 MB limit)")
+    text_exts = {
+        ".txt", ".py", ".js", ".ts", ".tsx", ".jsx", ".ps1", ".bat", ".cmd", ".sh", ".bash",
+        ".html", ".htm", ".css", ".scss", ".sql", ".md", ".csv", ".tsv", ".json", ".yaml",
+        ".yml", ".log", ".xml", ".toml", ".ini", ".conf", ".java", ".c", ".h", ".cpp", ".go",
+        ".rs", ".rb", ".php", ".rtf",
+    }
+    if source.suffix.lower() in text_exts:
+        text = source.read_text(encoding="utf-8-sig", errors="replace")[:500_000]
+        output_suffix = source.suffix.lower() or ".txt"
+        output_format = "text"
+    elif source.suffix.lower() in {".pdf", ".docx", ".xlsx"}:
+        try:
+            from module1_organizer.file_reader import read_file
+            extracted = read_file(str(source)).get("text", "")
+        except Exception as exc:
+            raise HTTPException(status_code=415, detail=f"Could not extract text for sanitization: {exc}") from exc
+        if not extracted or extracted.startswith("[Error reading file:"):
+            raise HTTPException(status_code=415, detail="No sanitizable text could be extracted from this file")
+        text = extracted[:500_000]
+        output_suffix = ".txt"
+        output_format = f"sanitized text extraction from {source.suffix.lower()}"
+    else:
+        raise HTTPException(status_code=415, detail="Sanitization supports text, code, PDF, DOCX, and XLSX files")
+
+    sanitized, counts = _redact_sensitive_text(text)
+    target_dir = ROOT / "data" / "sanitized"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", source.stem).strip("._-") or "file"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    target = target_dir / f"{safe_stem}.sanitized-{stamp}{output_suffix}"
+    target.write_text(sanitized, encoding="utf-8")
+    return {
+        "file_path": str(source),
+        "safe_copy_path": str(target.resolve()),
+        "scan_id": job.get("scan_id"),
+        "output_format": output_format,
+        "redaction_count": sum(counts.values()),
+        "redactions": counts,
+        "original_preview": text[:6000],
+        "sanitized_preview": sanitized[:6000],
+    }
+
+
+def _copilot_citations(message: str) -> list[dict[str, Any]]:
+    job = _latest_completed_job()
+    if job is None:
+        return []
+    state = job["state"]
+    tokens = {token.lower() for token in re.findall(r"[A-Za-z0-9_.-]{3,}", message)}
+    actions = state.get("plan", []) if isinstance(state.get("plan"), list) else []
+
+    def relevance(row: dict[str, Any]) -> tuple[int, int]:
+        text = " ".join(str(row.get(key, "")) for key in ("source", "category", "mitre_id", "critic_verdict", "critic_reasoning", "reason"))
+        found = sum(token in text.lower() for token in tokens)
+        return (found, int(row.get("risk_score", 0) or 0))
+
+    ranked = sorted((row for row in actions if isinstance(row, dict)), key=relevance, reverse=True)[:6]
+    citations: list[dict[str, Any]] = []
+    for index, row in enumerate(ranked, start=1):
+        evidence = row.get("xai_evidence", [])
+        citations.append({
+            "id": f"F{index}", "type": "scan_file", "source": row.get("source", ""),
+            "category": row.get("category", "Other"), "mitre_id": row.get("mitre_id", "SAFE-00"),
+            "verdict": row.get("critic_verdict", "SAFE"), "risk_score": int(row.get("risk_score", 0) or 0),
+            "ai_confidence": int(row.get("ai_confidence", 55) or 55),
+            "reasoning": row.get("critic_reasoning", "Heuristic review completed; inspect evidence before acting."),
+            "evidence": [
+                {"line_number": item.get("line_number"), "feature": item.get("feature"), "mitre_id": item.get("mitre_id")}
+                for item in evidence if isinstance(item, dict)
+            ][:8],
+        })
+    for index, row in enumerate(_manifest_rows()[:4], start=1):
+        citations.append({"id": f"Q{index}", "type": "quarantine_manifest", "source": row.get("file", row.get("path", "Quarantined item")), "detail": row})
+
+    try:
+        from module2_investigator.logger import read_log
+        entries = read_log()
+    except Exception:
+        entries = []
+    log_rows = [entry for entry in entries if isinstance(entry, dict)]
+    for index, entry in enumerate(log_rows[-4:], start=1):
+        data = entry.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
+        safe_data = {key: data[key] for key in ("file", "folder", "file_count", "action_count", "blocked_count", "reason", "status", "destination") if key in data}
+        citations.append({"id": f"L{index}", "type": "audit_log", "source": entry.get("timestamp", "timestamp unavailable"), "event": entry.get("event", "event"), "detail": safe_data})
+    return citations[:14]
+
+
+def _copilot_remediation(citations: list[dict[str, Any]]) -> list[str]:
+    ids = {str(row.get("mitre_id", "")) for row in citations}
+    steps = []
+    if "AML.T0051" in ids:
+        steps.append("Treat prompt-like instructions in the file as untrusted data; isolate the file and do not execute or follow its embedded directions.")
+    if "T1552" in ids:
+        steps.append("Rotate any exposed credentials or tokens, invalidate active sessions, and remove secrets from the source and downstream copies.")
+    if "T1059" in ids:
+        steps.append("Keep the script quarantined; inspect the cited lines in an isolated environment before any execution.")
+    if "T1041" in ids:
+        steps.append("Review outbound network access and endpoint logs, block unauthorized destinations, and rotate credentials that may have left the host.")
+    if "T1005" in ids:
+        steps.append("Limit access to the sensitive data, redact unnecessary identifiers, and confirm the file is stored only in an approved location.")
+    if not steps:
+        steps.append("Review the cited scan findings and chain-integrity status; no automated file movement or deletion is performed by the Copilot.")
+    return steps
+
+
+def _copilot_model_answer(message: str, citations: list[dict[str, Any]]) -> str | None:
+    if not os.getenv("GROQ_API_KEY") or not citations:
+        return None
+    try:
+        from langchain_groq import ChatGroq
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        llm = ChatGroq(model="openai/gpt-oss-120b", api_key=os.getenv("GROQ_API_KEY"), temperature=0)
+        context = json.dumps(citations, ensure_ascii=False, default=str)[:18000]
+        result = llm.invoke([
+            SystemMessage(content=("You are GuardianTrace's evidence-grounded forensic copilot. "
+                "Use only the supplied scan, manifest, and audit evidence. Do not infer facts not present. "
+                "Cite supporting records using their exact bracketed IDs, e.g. [F1], [Q1], [L1]. "
+                "If evidence is insufficient, say so. Do not claim an attack is confirmed from a heuristic alone.")),
+            HumanMessage(content=f"Question: {message}\n\nGrounded evidence JSON:\n{context}"),
+        ])
+        text = result.content if isinstance(result.content, str) else str(result.content)
+        return text.strip()[:6000] or None
+    except Exception:
+        return None
+
+
+@app.post("/api/copilot/chat")
+def copilot_chat(request: CopilotRequest) -> dict[str, Any]:
+    citations = _copilot_citations(request.message)
+    chain = _verify_audit_chain()
+    if citations:
+        lead = citations[:3]
+        answer = "Grounded in the latest GuardianTrace scan and local forensic records: " + "; ".join(
+            f"[{row['id']}] {row.get('source', 'record')} — {row.get('critic_reasoning', row.get('event', row.get('detail', 'recorded evidence')))}"
+            for row in lead
+        )
+    else:
+        answer = "There are no completed scan results or forensic records available to cite yet. Run a scan, then ask again."
+    model_answer = _copilot_model_answer(request.message, citations)
+    if model_answer:
+        answer = model_answer
+        cited_ids = {row["id"] for row in citations}
+        if not any(f"[{identifier}]" in answer for identifier in cited_ids):
+            answer += "\n\nSupporting records: " + ", ".join(f"[{identifier}]" for identifier in list(cited_ids)[:4])
+    return {
+        "answer": answer,
+        "citations": citations,
+        "remediation_steps": _copilot_remediation(citations),
+        "chain_integrity": chain,
+        "scan_id": (_latest_completed_job() or {}).get("scan_id"),
+        "generated_by": "configured_groq" if model_answer else "grounded_local_retrieval",
+    }
+
+
 @app.get("/api/scan/{scan_id}")
 def scan_status(scan_id: str) -> dict[str, Any]:
     return jsonable_encoder(_get_job(scan_id))
@@ -389,9 +625,12 @@ def vault() -> dict[str, Any]:
 @app.get("/api/logs")
 def logs() -> dict[str, Any]:
     try:
-        _, read_log, _, _ = _backend_investigator()
+        from module2_investigator.logger import read_log
+
         entries = read_log()
-        return {"entries": entries if isinstance(entries, list) else [], "integrity_valid": _integrity_status(entries)}
+        entries = entries if isinstance(entries, list) else []
+        chain = _verify_audit_chain()
+        return {"entries": entries, "integrity_valid": _chain_status(entries, chain), "chain_integrity": chain}
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -403,6 +642,7 @@ def run_investigation(request: InvestigationRequest) -> dict[str, Any]:
         investigate, read_log, _, generate_report = _backend_investigator()
         result = investigate(request.description)
         entries = read_log()
+        chain = _verify_audit_chain()
         report_path = generate_report(result, entries if isinstance(entries, list) else [])
         path = Path(report_path).expanduser()
         if not path.is_absolute():
@@ -413,7 +653,8 @@ def run_investigation(request: InvestigationRequest) -> dict[str, Any]:
         return jsonable_encoder({
             "result": result,
             "events": entries if isinstance(entries, list) else [],
-            "integrity_valid": _integrity_status({"result": result, "events": entries}),
+            "integrity_valid": _chain_status(entries if isinstance(entries, list) else [], chain),
+            "chain_integrity": chain,
             "report_url": "/api/report/pdf",
         })
     except Exception as exc:
@@ -432,7 +673,8 @@ def download_report() -> FileResponse:
 @app.post("/api/logs/clear")
 def clear_audit_log() -> dict[str, str]:
     try:
-        _, _, clear_log, _ = _backend_investigator()
+        from module2_investigator.logger import clear_log
+
         clear_log()
         return {"status": "ok", "message": "Audit log cleared"}
     except Exception as exc:
