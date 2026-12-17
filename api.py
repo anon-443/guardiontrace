@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent
 FRONTEND = ROOT / "frontend" / "index.html"
 MANIFEST = ROOT / "_QUARANTINE" / "quarantine_manifest.json"
 VAULT = ROOT / "Confidential_Vault"
+REPORTS = ROOT / "reports"
 
 app = FastAPI(title="GuardianTrace API", version="1.0.0")
 
@@ -59,6 +60,15 @@ class SanitizeRequest(BaseModel):
 
 class CopilotRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
+
+
+class FirewallScanRequest(BaseModel):
+    text: str | None = Field(default=None, max_length=500_000)
+    content: str | None = Field(default=None, max_length=500_000)
+    file_path: str | None = Field(default=None, max_length=4096)
+    filename: str | None = Field(default=None, max_length=512)
+    chunk_size: int = Field(default=600, ge=100, le=4000)
+    chunk_overlap: int = Field(default=80, ge=0, le=2000)
 
 
 def _backend_organizer():
@@ -127,8 +137,8 @@ def _known_scanned_file(file_path: str) -> tuple[Path, dict[str, Any]]:
 
 _REDACTION_RULES = (
     ("CNIC", re.compile(r"\b\d{5}-\d{7}-\d\b")),
-    ("API_KEY", re.compile(r"(?i)\b(?:api[_ -]?key|access[_ -]?key|secret[_ -]?key|client[_ -]?secret)\b\s*[:=]\s*[\"']?[A-Za-z0-9_./+=-]{8,}[\"']?")),
-    ("SECRET", re.compile(r"(?i)\b(?:password|passwd|pwd|token|bearer)\b\s*[:=]\s*[\"']?[^\s\"']{6,}")),
+    ("API_KEY", re.compile(r"(?i)(?<![A-Za-z0-9])(?:api[_ -]?key|access[_ -]?key|secret[_ -]?key|client[_ -]?secret)\b\s*[:=]\s*[\"']?[A-Za-z0-9_./+=-]{8,}[\"']?")),
+    ("SECRET", re.compile(r"(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd|token|bearer)\b\s*[:=]\s*[\"']?[^\s\"']{6,}")),
     ("SECRET", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
     ("EMAIL", re.compile(r"\b[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,190}\.[A-Z]{2,24}\b", re.I)),
     ("PHONE", re.compile(r"\b(?:(?:\+?\d{1,3}[\s.-])?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})\b", re.I)),
@@ -147,8 +157,9 @@ def _redact_sensitive_text(text: str) -> tuple[str, dict[str, int]]:
 
 def _verify_audit_chain() -> dict[str, Any]:
     try:
-        from module2_investigator.logger import verify_log_chain
-        return verify_log_chain()
+        from verify_chain import verify_chain
+
+        return verify_chain()
     except Exception as exc:
         return {"valid": False, "checked": 0, "legacy_count": 0, "error": str(exc), "current_hash": None}
 
@@ -156,7 +167,7 @@ def _verify_audit_chain() -> dict[str, Any]:
 def _chain_status(entries: list[Any], chain: dict[str, Any]) -> bool | None:
     if not entries:
         return None
-    return bool(chain.get("valid") and chain.get("checked", 0) > 0 and chain.get("legacy_count", 0) == 0)
+    return bool(chain.get("valid"))
 
 
 def _run_scan(scan_id: str, folder_path: str) -> None:
@@ -164,10 +175,13 @@ def _run_scan(scan_id: str, folder_path: str) -> None:
     initial_state = {
         "folder_path": folder_path,
         "files": [],
+        "firewall": [],
         "file_data": [],
         "plan": [],
         "approved": False,
         "results": [],
+        "auto_quarantined": [],
+        "classification_complete": False,
     }
     try:
         build_organizer_graph = _backend_organizer()
@@ -293,6 +307,99 @@ def home() -> HTMLResponse:
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "GuardianTrace API"}
+
+
+@app.post("/api/firewall/scan")
+def firewall_scan(request: FirewallScanRequest) -> dict[str, Any]:
+    from module1_organizer.injection_detector import optional_llm_explanation, scan_text_chunks
+    from module1_organizer import self_healing
+
+    text = request.text if request.text is not None else request.content
+    source = request.filename or "text"
+    scan_path: Path | None = None
+    if text is None and request.file_path:
+        path = Path(request.file_path).expanduser()
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="File not found for firewall scan")
+        if path.stat().st_size > 25 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="File is too large for firewall scan (25 MB limit)")
+        try:
+            from module1_organizer.file_reader import read_file
+
+            text = read_file(str(path)).get("text", "")
+        except Exception:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        source = request.filename or path.name
+        scan_path = path
+    if text is None:
+        raise HTTPException(status_code=422, detail="Provide text, content, or file_path to scan")
+    scrutiny = self_healing.get_heightened_settings()
+    heightened = bool(scrutiny.get("active"))
+    threshold = scrutiny.get("effective_embedding_threshold") if heightened else None
+    result = scan_text_chunks(
+        text,
+        source=source,
+        chunk_size=request.chunk_size,
+        overlap=request.chunk_overlap,
+        embedding_threshold=threshold,
+        heightened=heightened,
+    )
+    result["blocking_mode"] = "deterministic_rules"
+    triggered = None
+    if scan_path is not None and str(result.get("verdict", "")).upper() == "UNTRUSTED":
+        evidence = result.get("evidence", []) if isinstance(result.get("evidence"), list) else []
+        untrusted_lines = sorted({
+            item.get("line_number")
+            for item in evidence
+            if isinstance(item, dict)
+            and str(item.get("label", "")).upper() == "UNTRUSTED"
+            and item.get("line_number") is not None
+        })
+        mitre = result.get("mitre_id") or "AML.T0051"
+        reason = (
+            f"Blocked by firewall file scan ({mitre}) at line(s) {untrusted_lines or ['?']}: "
+            "untrusted prompt-injection content"
+        )
+        triggered = self_healing.trigger_auto_quarantine(
+            str(scan_path),
+            detection_source="file_scanner",
+            reason=reason,
+            mitre_id=mitre,
+            verdict="UNTRUSTED",
+            evidence=evidence,
+            filename=scan_path.name,
+        )
+        if triggered:
+            result["auto_quarantine"] = triggered
+    if triggered:
+        result["self_healing"] = self_healing.get_self_healing_status()
+    elif scan_path is not None and heightened:
+        self_healing.consume_heightened_scrutiny(str(scan_path))
+        result["self_healing"] = self_healing.get_self_healing_status()
+    explanation = optional_llm_explanation(result)
+    if explanation:
+        result["explanation"] = explanation
+    return jsonable_encoder(result)
+
+
+@app.post("/api/redteam/run")
+def redteam_run() -> dict[str, Any]:
+    from benchmark.redteam_evaluator import run_redteam_evaluation
+
+    try:
+        return jsonable_encoder(run_redteam_evaluation())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Red-team evaluation failed: {exc}") from exc
+
+
+@app.get("/api/benchmark/paraphrase-robustness")
+def paraphrase_robustness() -> dict[str, Any]:
+    from benchmark.paraphrase_evaluator import run_paraphrase_robustness
+
+    try:
+        return jsonable_encoder(run_paraphrase_robustness())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Paraphrase robustness evaluation failed: {exc}") from exc
 
 
 @app.post("/api/scan", status_code=202)
@@ -599,7 +706,14 @@ def copilot_chat(request: CopilotRequest) -> dict[str, Any]:
 
 @app.get("/api/scan/{scan_id}")
 def scan_status(scan_id: str) -> dict[str, Any]:
-    return jsonable_encoder(_get_job(scan_id))
+    job = _get_job(scan_id)
+    try:
+        from module1_organizer import self_healing
+
+        job["self_healing"] = self_healing.get_self_healing_status()
+    except Exception:
+        pass
+    return jsonable_encoder(job)
 
 
 @app.post("/api/execute", status_code=202)
@@ -612,6 +726,31 @@ def execute_scan(request: ExecuteRequest, background_tasks: BackgroundTasks) -> 
     return {"scan_id": request.scan_id, "status": "queued_execution", "message": "Execution queued"}
 
 
+@app.get("/api/correlate")
+def correlate_threats(scan_id: str | None = None) -> dict[str, Any]:
+    """Correlate entities and risk across files in the latest completed scan."""
+    job: dict[str, Any] | None
+    if scan_id:
+        job = _get_job(scan_id)
+    else:
+        job = _latest_completed_job()
+    if job is None:
+        raise HTTPException(status_code=409, detail="Complete a scan before correlating threats")
+    if job.get("status") not in ("completed", "executed"):
+        raise HTTPException(status_code=409, detail="Scan must complete before threats can be correlated")
+    state = job.get("state")
+    if not isinstance(state, dict):
+        raise HTTPException(status_code=409, detail="Scan state is not available for correlation")
+    try:
+        from module2_investigator.correlator import correlate_scan
+
+        return jsonable_encoder(correlate_scan(state, scan_id=job.get("scan_id") or scan_id))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Threat correlation unavailable: {exc}") from exc
+
+
 @app.get("/api/vault")
 def vault() -> dict[str, Any]:
     confidential = []
@@ -620,6 +759,40 @@ def vault() -> dict[str, Any]:
             if path.is_file():
                 confidential.append({"file": str(path.relative_to(ROOT)), "category": "CONFIDENTIAL"})
     return {"quarantined": _manifest_rows(), "confidential": confidential}
+
+
+@app.get("/api/audit/verify")
+def audit_verify() -> dict[str, Any]:
+    """Independently re-read and verify the SHA-256 hash chain from disk."""
+    try:
+        from verify_chain import verify_chain
+
+        return jsonable_encoder(verify_chain())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Chain verification failed: {exc}") from exc
+
+
+@app.get("/api/self-healing/status")
+def self_healing_status() -> dict[str, Any]:
+    try:
+        from module1_organizer import self_healing
+
+        return jsonable_encoder(self_healing.get_self_healing_status())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Self-healing status unavailable: {exc}") from exc
+
+
+@app.get("/api/self-healing/incidents/{incident_id}/pdf")
+def self_healing_incident_report(incident_id: str) -> FileResponse:
+    try:
+        from module1_organizer import self_healing
+
+        path = self_healing.get_incident_report_path(incident_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Incident report unavailable: {exc}") from exc
+    if path is None:
+        raise HTTPException(status_code=404, detail="Incident report PDF not found")
+    return FileResponse(path, media_type="application/pdf", filename=path.name)
 
 
 @app.get("/api/logs")
@@ -635,12 +808,32 @@ def logs() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+def _latest_disk_report() -> Path | None:
+    try:
+        candidates = [path for path in REPORTS.glob("investigation_report*.pdf") if path.is_file()]
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    try:
+        return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.name)).resolve()
+    except OSError:
+        return None
+
+
 @app.post("/api/investigate")
 def run_investigation(request: InvestigationRequest) -> dict[str, Any]:
     global _latest_report
     try:
         investigate, read_log, _, generate_report = _backend_investigator()
         result = investigate(request.description)
+        if isinstance(result, dict) and result.get("mode") == "offline_fallback":
+            offline = True
+        elif isinstance(result, dict) and "error" in result:
+            detail = str(result.get("error") or "Investigation failed")
+            raise HTTPException(status_code=503, detail=f"Investigation failed: {detail}")
+        else:
+            offline = False
         entries = read_log()
         chain = _verify_audit_chain()
         report_path = generate_report(result, entries if isinstance(entries, list) else [])
@@ -656,15 +849,22 @@ def run_investigation(request: InvestigationRequest) -> dict[str, Any]:
             "integrity_valid": _chain_status(entries if isinstance(entries, list) else [], chain),
             "chain_integrity": chain,
             "report_url": "/api/report/pdf",
+            "mode": "offline_fallback" if offline else None,
         })
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/api/report/pdf")
 def download_report() -> FileResponse:
+    global _latest_report
     with _report_lock:
         path = _latest_report
+        if path is None or not path.is_file():
+            path = _latest_disk_report()
+            _latest_report = path
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail="No forensic PDF report is available; run an investigation first")
     return FileResponse(path, media_type="application/pdf", filename=path.name)

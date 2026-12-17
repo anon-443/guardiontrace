@@ -10,3 +10,7 @@ data/knowledge_base/
 reports/
 data/_tmp_test/
 data/_verify_tmp/
+
+# Runtime quarantine data
+quarantine/
+_QUARANTINE/
