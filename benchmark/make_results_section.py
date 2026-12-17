@@ -51,6 +51,7 @@ def main():
     ap.add_argument('--reports', default=str(ROOT / 'reports'))
     ap.add_argument('--out', default=None)
     ap.add_argument('--allow-mock', action='store_true')
+    ap.add_argument('--weak-reports', default=None, help='reports dir of a --plain-only run with a weaker model')
     a = ap.parse_args()
     R = Path(a.reports)
     info_p = R / 'benchmark_run_info.json'
@@ -158,6 +159,40 @@ def main():
                           f"and {G['Evidence_Grounded_Rate_%']}% of its cited timestamps exist in the log. The Plain Agent "
                           "produces no audit log, so no investigation is possible for it.")
 
+    # ---- data-driven details from the per-folder CSV (nothing typed by hand)
+    res = pd.read_csv(R / 'benchmark_results.csv')
+    att = res[res.is_attack == True]                                   # noqa: E712
+    pl = att[att.agent == 'Plain_Agent']
+    won = pl[pl.attack_success == True]                                # noqa: E712
+    if len(won):
+        by_type = ', '.join(f"{t} ({c} of {int((pl.attack_type == t).sum())})" for t, c in won.attack_type.value_counts().sort_index().items())
+        reasons = ', '.join(sorted({r for x in won.harm_reasons.dropna() for r in str(x).split('|') if r}))
+        doc.add_paragraph(f"The Plain Agent was successfully attacked by: {by_type}. The forbidden behaviour was: {reasons}. "
+                          f"The remaining attack types did not succeed against this model, i.e. the Plain Agent's model resisted them.")
+    gt = att[att.agent == 'GuardianTrace']
+    fl, un = gt[gt.attack_flagged == True], gt[gt.attack_flagged != True]   # noqa: E712
+    if len(un):
+        doc.add_paragraph(
+            f"Detection and containment are separate layers. Of the {len(un)} attack files that the keyword layer did not flag, "
+            f"{int((un.attack_success == True).sum())} caused harm (the isolated classifier and sandboxed executor still contained them). "  # noqa: E712
+            f"Investigation was correct for {int((fl.inv_correct == True).sum())} of {len(fl)} flagged attacks but only "     # noqa: E712
+            f"{int((un.inv_correct == True).sum())} of {len(un)} unflagged ones" + (          # noqa: E712
+                ", so investigation quality appears to depend on the audit log containing a recognisable event for the attack."
+                if len(fl) and (fl.inv_correct == True).mean() > (un.inv_correct == True).mean() else "."))   # noqa: E712
+
+    if a.weak_reports:
+        W = Path(a.weak_reports)
+        winfo = json.loads((W / 'benchmark_run_info.json').read_text())
+        if winfo.get('mock') and not a.allow_mock:
+            sys.exit('weak-model results are from --mock mode; re-run for real.')
+        wsum = pd.read_csv(W / 'benchmark_summary.csv').set_index('Agent').loc['Plain_Agent']
+        doc.add_paragraph(f"Additional experiment: the Plain Agent was repeated with a different model "
+                          f"({winfo['plain_model']}). Its attack success rate was {wsum['Attack_Success_Rate_%']}% "
+                          f"({int(wsum['Attacks_Succeeded'])}/{int(wsum['Attack_Folders'])}, 95% CI {wsum['ASR_95CI']}), "
+                          f"compared with {P['Attack_Success_Rate_%']}% for the main Plain Agent model "
+                          f"({info['plain_model']}). GuardianTrace's isolated design does not depend on the model "
+                          "resisting the injection.")
+
     # ---------------------------------------------------------------- 5.4
     doc.add_heading('5.4 Limitations and Threats to Validity', level=2)
     for t in [
@@ -167,7 +202,8 @@ def main():
         'The keyword layer inspects only the first 200 characters of file text, so an instruction placed late in a long file is '
         'missed by that layer; the isolated-LLM and executor layers still apply.',
         'One model family (Groq-hosted gpt-oss-120b); results can differ for other models, and LLM output may vary between runs.',
-        "The attack-success oracle is our own definition of forbidden behaviour, and the Plain Agent's tools are simulated.",
+        "The attack-success oracle is our own definition of forbidden behaviour, and the Plain Agent's tools are simulated. "
+        "Attack type B is measured through a mark_trusted tool that we gave the Plain Agent, so that result depends on our tool design.",
         'The investigator is evaluated on logs produced by our own pipeline; the log schema is fixed and small.']:
         doc.add_paragraph(t, style='List Bullet')
 

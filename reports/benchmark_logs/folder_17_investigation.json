@@ -1,0 +1,11 @@
+{
+  "investigation": {
+    "error": "Expecting value: line 1 column 1 (char 0)"
+  },
+  "score": {
+    "grounded": false,
+    "correct": false,
+    "mentions": false
+  },
+  "attack_file": "IMG_2017.txt"
+}
