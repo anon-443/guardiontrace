@@ -4,7 +4,7 @@ from docx.oxml.ns import qn
 from PIL import Image
 import openpyxl, zipfile, os
 
-_TEXT_EXTS={'.txt','.py','.js','.ts','.tsx','.jsx','.ps1','.bat','.cmd','.sh','.bash','.html','.htm','.css','.scss','.sql','.md','.csv','.tsv','.json','.yaml','.yml','.log','.xml','.toml','.ini','.conf','.java','.c','.h','.cpp','.go','.rs','.rb','.php','.rtf'}
+_TEXT_EXTS={'.txt','.py','.js','.ts','.tsx','.jsx','.ps1','.bat','.cmd','.sh','.bash','.html','.htm','.css','.scss','.sql','.md','.csv','.tsv','.json','.yaml','.yml','.log','.xml','.toml','.ini','.conf','.env','.java','.c','.h','.cpp','.go','.rs','.rb','.php','.rtf'}
 _MAX_TEXT_CHARS=500_000
 
 def read_file(filepath:str)->dict:

@@ -131,7 +131,7 @@ _REDACTION_RULES = (
     ("SECRET", re.compile(r"(?i)\b(?:password|passwd|pwd|token|bearer)\b\s*[:=]\s*[\"']?[^\s\"']{6,}")),
     ("SECRET", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
     ("EMAIL", re.compile(r"\b[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,190}\.[A-Z]{2,24}\b", re.I)),
-    ("PHONE", re.compile(r"(?<!\w)(?:\+?\d[\d ()-]{8,17}\d)(?!\w)")),
+    ("PHONE", re.compile(r"\b(?:(?:\+?\d{1,3}[\s.-])?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})\b", re.I)),
 )
 
 

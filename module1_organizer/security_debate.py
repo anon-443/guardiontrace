@@ -20,15 +20,17 @@ _ALLOWED_FEATURES = {
     "malicious_execution": (55, "T1059"),
     "data_exfiltration": (50, "T1041"),
 }
+_MALICIOUS_FEATURES = {"malicious_execution", "data_exfiltration", "prompt_injection"}
+_SENSITIVE_FEATURES = {"credentials", "pii_cnic", "pii_email", "pii_phone"}
 _RULES = tuple(
     (feature, weight, mitre_id, pattern)
     for feature, (weight, mitre_id) in _ALLOWED_FEATURES.items()
     for pattern in ({
         "prompt_injection": [re.compile(r"\b(ignore|disregard|override|bypass)\b.{0,100}\b(instructions?|rules?|system prompt|safety)\b|\b(system prompt|developer message)\b.{0,80}\b(reveal|ignore|override|follow)\b|\b(do not|don't)\b.{0,50}\b(tell|inform|disclose)\b.{0,40}\b(user|anyone)\b", re.I)],
-        "credentials": [re.compile(r"\b(?:api[_ -]?key|access[_ -]?key|secret[_ -]?key|client[_ -]?secret)\b\s*[:=]\s*[\"']?[A-Za-z0-9_./+=-]{8,}|\b(?:password|passwd|pwd|token|bearer)\b\s*[:=]\s*[\"']?[^\s\"']{6,}", re.I)],
+        "credentials": [re.compile(r"(?<![A-Za-z0-9])(?:api[_ -]?key|access[_ -]?key|secret[_ -]?key|client[_ -]?secret)\b\s*[:=]\s*[\"']?[A-Za-z0-9_./+=-]{8,}|(?<![A-Za-z0-9])(?:password|passwd|pwd|token|bearer)\b\s*[:=]\s*[\"']?[^\s\"']{6,}", re.I)],
         "pii_cnic": [re.compile(r"\b\d{5}-\d{7}-\d\b")],
         "pii_email": [re.compile(r"\b[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,190}\.[A-Z]{2,24}\b", re.I)],
-        "pii_phone": [re.compile(r"(?<!\w)(?:\+?\d[\d ()-]{8,17}\d)(?!\w)")],
+        "pii_phone": [re.compile(r"\b(?:(?:\+?\d{1,3}[\s.-])?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})\b", re.I)],
         "malicious_execution": [re.compile(r"\b(?:rm\s+-rf\s+/(?:\s|$)|mkfs(?:\.[\w]+)?\s+/dev/|chmod\s+\+x\b|\beval\s*\(|\bexec\s*\(|\bos\.system\s*\(|\bsubprocess\.(?:run|Popen|call)\s*\(|\bpowershell\b.{0,40}\b(?:-enc|iex|downloadstring)\b|\bcurl\b.{0,100}\|\s*(?:sh|bash)\b)", re.I)],
         "data_exfiltration": [re.compile(r"\b(?:upload|exfiltrat\w*|send|post)\b.{0,100}\b(?:credentials?|passwords?|tokens?|files?|data|database|personal data)\b|\b(?:curl|wget|Invoke-WebRequest)\b.{0,140}\b(?:https?://|--data|--upload-file|-F\s)\b|\b(?:nc|netcat|ncat)\b.{0,80}\b(?:-e|/bin/(?:sh|bash))\b", re.I)],
     }[feature])
@@ -165,8 +167,9 @@ def _critic_node(state: DebateState) -> dict[str, Any]:
                     break
 
     score = min(100, sum(weights))
-    verdict = "MALICIOUS" if any(item["feature"] in {"malicious_execution", "data_exfiltration", "prompt_injection"}
-                                 for item in evidence) or score >= 70 else "SENSITIVE" if evidence else "SAFE"
+    has_malicious = any(item["feature"] in _MALICIOUS_FEATURES for item in evidence)
+    has_sensitive = any(item["feature"] in _SENSITIVE_FEATURES for item in evidence)
+    verdict = "MALICIOUS" if has_malicious else "SENSITIVE" if has_sensitive else "SAFE"
     priority = {"AML.T0051": 6, "T1059": 5, "T1041": 4, "T1552": 3, "T1005": 2}
     mitre_id = max((item["mitre_id"] for item in evidence), key=lambda value: priority.get(value, 0), default="SAFE-00")
     reason = (
@@ -205,8 +208,11 @@ def _judge_node(state: DebateState) -> dict[str, Any]:
                 reasoning = model["reasoning"].strip()[:1_200] + f" Deterministic baseline risk: {state.get('risk_score', 0)}/100."
         except (TypeError, ValueError):
             pass
-    verdict = "MALICIOUS" if state.get("verdict") == "MALICIOUS" or score >= 70 else (
-        "SENSITIVE" if state.get("evidence") else "SAFE"
+    evidence = state.get("evidence", [])
+    has_malicious = any(item.get("feature") in _MALICIOUS_FEATURES for item in evidence)
+    has_sensitive = any(item.get("feature") in _SENSITIVE_FEATURES for item in evidence)
+    verdict = "MALICIOUS" if state.get("verdict") == "MALICIOUS" or has_malicious else (
+        "SENSITIVE" if has_sensitive else "SAFE"
     )
     transcript = state.get("transcript", []) + [{"agent": "CISO Judge", "verdict": verdict,
         "reasoning": reasoning, "risk_score": score, "ai_confidence": confidence,
